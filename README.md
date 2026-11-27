@@ -1,5 +1,13 @@
 # wb-armor 2.1（重构版，无历史包袱）
 
+> **这是 `jiuhuweisi-maker/wb-armor` 增强 fork**，不是上游原样镜像。
+> 上游：[Bailan766/wb-armor](https://github.com/Bailan766/wb-armor)。
+> 本分支修复了 Codex Responses 事件/图片输入/断流判定/会话落盘，提供 Windows 一键配置环境与启动竞态守护，
+> 并把 Codex 更新后的只读数据库坑固化成修复脚本。**相对上游的全部改动见 [FORK.md](FORK.md)。**
+>
+> Windows 新用户：双击 `一键配置环境.cmd` 即可（拉四服务 + 最小化守护窗口）。
+> Codex 更新后打不开：双击 `修复Codex更新.cmd`。
+
 WorkBuddy / CodeBuddy 本地反代 + 破甲 + 多源路由，供 Codex 与 DeepSeek Harness 使用。
 只保留重构后的 **内核 + CLI + 单文件 GUI**；旧面板、旧探针、旧入口已全部删除。
 
