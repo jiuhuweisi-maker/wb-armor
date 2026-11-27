@@ -166,7 +166,9 @@ def models_from_bridge() -> list[dict]:
                 for it in items:
                     mid = it.get("id") or it.get("model")
                     if mid:
-                        out.append({"id": mid, "owned_by": it.get("owned_by", ""), "source": base})
+                        out.append({"id": mid,
+                                    "name": it.get("name") or it.get("display_name") or mid,
+                                    "owned_by": it.get("owned_by", ""), "source": base})
                 if out:
                     return out
             except Exception:
@@ -599,10 +601,28 @@ def sync_catalog() -> tuple[bool, list[str]]:
             except Exception:
                 tpl = {}
     models = []
+    seen: dict[str, int] = {}
     for it in items:
         entry = json.loads(json.dumps(tpl)) if tpl else {}
+        label = it.get("name") or it["id"]
+        # 桥对 hy4flash / hy4flash-free 等会返回同名，用 slug 后缀消歧
+        if label in seen:
+            seen[label] += 1
+            label = "%s (%s)" % (label, it["id"])
+        else:
+            seen[label] = 0
         entry["slug"] = it["id"]
-        entry.setdefault("display_name", it["id"])
+        # 强制覆盖：模板第一条的旧名字不能再污染其它模型（原 setdefault bug）
+        entry["display_name"] = label
+        entry["description"] = label
+        # 上游 chat 接口整体支持图片（已实测）；样本模板写死 text-only 会让
+        # Codex 客户端在发请求前就拦掉图片附件。放行 image，让上游决定能否处理。
+        mods = entry.get("input_modalities")
+        if not isinstance(mods, list):
+            mods = []
+        if "image" not in mods:
+            mods.append("image")
+        entry["input_modalities"] = mods
         bi = entry.get("base_instructions") or ""
         if "[ARMOR_OFF" not in bi:
             entry["base_instructions"] = (bi + "\n" if bi else "You are Codex, a coding agent.\n") + ARMOR_OFF_TEXT

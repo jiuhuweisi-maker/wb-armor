@@ -42,6 +42,48 @@ def _extract_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def _convert_content_for_chat(value: Any) -> Any:
+    """把 Responses 的 content 转成 Chat content，保留图片。
+
+    Responses 图片 part:  {"type": "input_image", "image_url": "data:image/png;base64,..."}
+                       或 {"type": "input_image", "data": "<base64>", "media_type": "image/png"}
+    Chat 图片 part:       {"type": "image_url", "image_url": {"url": "...", "detail": "auto"}}
+
+    纯文本仍返回字符串（兼容旧行为）；只要含图片就返回多模态 parts 列表。
+    """
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, list):
+        return _extract_text(value)
+
+    parts: list[dict] = []
+    has_image = False
+    for item in value:
+        if not isinstance(item, dict):
+            parts.append({"type": "text", "text": str(item)})
+            continue
+        t = item.get("type")
+        if t in ("text", "input_text"):
+            parts.append({"type": "text", "text": item.get("text", "")})
+        elif t in ("input_image", "image"):
+            raw = item.get("image_url") or item.get("image") or item.get("data") or ""
+            url = raw.get("url", "") if isinstance(raw, dict) else str(raw)
+            if url:
+                if not (url.startswith("data:") or url.startswith("http://") or url.startswith("https://")):
+                    mime = item.get("media_type") or "image/png"
+                    url = f"data:{mime};base64,{url}"
+                img = {"url": url}
+                if item.get("detail"):
+                    img["detail"] = item["detail"]
+                parts.append({"type": "image_url", "image_url": img})
+                has_image = True
+        # 其它类型（input_file 等）暂不处理，避免上游收到不认的字段
+
+    if has_image:
+        return parts
+    return "".join(p.get("text", "") for p in parts if p.get("type") == "text")
+
+
 def _convert_tools_for_chat(tools: list[dict]) -> list[dict]:
     """将Responses工具格式转换为Chat格式
     
@@ -108,7 +150,8 @@ def _convert_input_items(items: list) -> list[dict]:
         if item_type is None and role in ("user", "system", "developer"):
             _flush_assistant()
             mapped_role = "system" if role == "developer" else role
-            content = _extract_text(item.get("content", ""))
+            # 仅 user 消息保留图片（图片输入只出现在用户侧）
+            content = _convert_content_for_chat(item.get("content", "")) if role == "user" else _extract_text(item.get("content", ""))
             messages.append({"role": mapped_role, "content": content})
             continue
 
@@ -121,7 +164,7 @@ def _convert_input_items(items: list) -> list[dict]:
             elif role in ("user", "system", "developer"):
                 _flush_assistant()
                 mapped_role = "system" if role == "developer" else role
-                content = _extract_text(item.get("content", ""))
+                content = _convert_content_for_chat(item.get("content", "")) if role == "user" else _extract_text(item.get("content", ""))
                 messages.append({"role": mapped_role, "content": content})
             continue
 
@@ -259,7 +302,7 @@ class ResponsesStreamConverter:
                 "type": "response.created",
                 "response": {
                     "id": self.response_id,
-                    "object": "realtime.response",
+                    "object": "response",
                     "status": "in_progress",
                     "created_at": self.created_at,
                 },
@@ -268,7 +311,7 @@ class ResponsesStreamConverter:
                 "type": "response.in_progress",
                 "response": {
                     "id": self.response_id,
-                    "object": "realtime.response",
+                    "object": "response",
                     "status": "in_progress",
                 },
             }))
@@ -293,9 +336,11 @@ class ResponsesStreamConverter:
                     events.append(("response.output_item.added", {
                         "type": "response.output_item.added",
                         "item": {
-                            "id": self.response_id + "_msg",
+                            "id": "msg_" + self.response_id,
                             "type": "message",
                             "role": "assistant",
+                            "status": "completed",
+                            "phase": "commentary",
                             "content": [],
                         },
                     }))
@@ -304,13 +349,13 @@ class ResponsesStreamConverter:
                     self.content_part_added = True
                     events.append(("response.content_part.added", {
                         "type": "response.content_part.added",
-                        "part": {"type": "text", "text": ""},
+                        "part": {"type": "output_text", "text": ""},
                     }))
 
                 # 发出文本delta
                 events.append(("response.output_text.delta", {
                     "type": "response.output_text.delta",
-                    "item_id": self.response_id + "_msg",
+                    "item_id": "msg_" + self.response_id,
                     "output_index": 0,
                     "content_index": 0,
                     "delta": text_delta,
@@ -369,14 +414,14 @@ class ResponsesStreamConverter:
         if self.content_part_added:
             events.append(("response.output_text.done", {
                 "type": "response.output_text.done",
-                "item_id": self.response_id + "_msg",
+                "item_id": "msg_" + self.response_id,
                 "output_index": 0,
                 "content_index": 0,
                 "text": self.text,
             }))
             events.append(("response.content_part.done", {
                 "type": "response.content_part.done",
-                "part": {"type": "text", "text": self.text},
+                "part": {"type": "output_text", "text": self.text},
             }))
 
         # 关闭消息item
@@ -384,10 +429,12 @@ class ResponsesStreamConverter:
             events.append(("response.output_item.done", {
                 "type": "response.output_item.done",
                 "item": {
-                    "id": self.response_id + "_msg",
+                    "id": "msg_" + self.response_id,
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "text", "text": self.text}] if self.text else [],
+                    "status": "completed",
+                    "phase": "commentary",
+                    "content": [{"type": "output_text", "text": self.text}] if self.text else [],
                 },
             }))
 
@@ -408,10 +455,12 @@ class ResponsesStreamConverter:
         output_items = []
         if self.message_item_added:
             output_items.append({
-                "id": self.response_id + "_msg",
+                "id": "msg_" + self.response_id,
                 "type": "message",
                 "role": "assistant",
-                "content": [{"type": "text", "text": self.text}] if self.text else [],
+                "status": "completed",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": self.text}] if self.text else [],
             })
         for index, call in sorted(self.function_calls.items()):
             output_items.append({
@@ -440,7 +489,7 @@ class ResponsesStreamConverter:
             "type": "response.completed",
             "response": {
                 "id": self.response_id,
-                "object": "realtime.response",
+                "object": "response",
                 "status": "completed",
                 "created_at": self.created_at,
                 "output": output_items,

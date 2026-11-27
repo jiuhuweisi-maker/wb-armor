@@ -28,3 +28,7 @@ Thumbs.db
 browser-profile/
 logs/
 .release-notes-*.md
+
+# ---- local runtime / backups ----
+.codex-guard.lock
+*.bak-*

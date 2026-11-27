@@ -148,11 +148,12 @@ const server = http.createServer(async (req, res) => {
 
       const wantStream = !!body.stream;
       let text = '';
+      // 必须在分支外：兜底合成分支的日志也要用它，放里面会 ReferenceError 把已开头的流弄死
+      const t0 = Date.now();
 
       // 1) 上游流式：先窥探首块，合法 SSE 就原样透传（保证客户端多轮状态机正确）
       if (!process.env.IG5_ONLY_FALLBACK && !ocDirect) {
         try {
-          const t0 = Date.now();
           const up = await fetch(UP + '/responses', {
             method: 'POST', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ ...body, stream: wantStream })
@@ -161,33 +162,49 @@ const server = http.createServer(async (req, res) => {
             const reader = up.body.getReader();
             const first = await reader.read();
             const s0 = first.done ? '' : Buffer.from(first.value).toString('utf8');
-            const passthrough = /^(event:|data:)/.test(s0);
+            // 上游首块就是传输错误帧（DNS 失败/断连）时不要透传，直接走下面的免费档兜底，
+            // 否则客户端只会收到一张错误卡而没有回答。
+            const firstChunkIsTransportError = /event: *error/.test(s0) && /getaddrinfo failed|upstream stream interrupted|server_error/.test(s0);
+            const passthrough = /^(event:|data:)/.test(s0) && !firstChunkIsTransportError;
             log.info('upstream.first', { rid, ms: Date.now() - t0, status: up.status, bytes: s0.length, passthrough });
             if (passthrough) {
               res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
               note(req, 200);
               res.write(s0);
-              let tail = s0.slice(-96), broke = null;
+              // 终止标记（event: response.completed）后跟着上千字符的 response JSON，
+              // 只看最后 96 字符会把标记截掉、把完整流误判成 incomplete。
+              // 改为逐块检测：保留尾部拼接窗口防跨块切断，命中过终止标记即视为完整。
+              const TERM_RE = /response\.(completed|failed|incomplete)\b|event: *error/;
+              let carry = s0.slice(-256);
+              let sawTerm = TERM_RE.test(s0);
+              let broke = null;
               try {
                 for (;;) {
                   const n = await reader.read();
                   if (n.done) break;
-                  res.write(Buffer.from(n.value));
-                  tail = (tail + Buffer.from(n.value).toString('utf8')).slice(-96);
+                  const chunk = Buffer.from(n.value).toString('utf8');
+                  res.write(n.value);
+                  if (!sawTerm) {
+                    const joined = carry + chunk;
+                    if (TERM_RE.test(joined)) sawTerm = true;
+                    carry = joined.slice(-256);
+                  }
                 }
               } catch (e) {
                 broke = e;
               }
-              const terminal = tail.includes('response.completed') || tail.includes('response.failed') || tail.includes('response.incomplete');
-              if (broke || !terminal) {
+              // 已见终止标记就不再补发（即使读尾发生 broke），只有真没见到才补
+              if (!sawTerm) {
                 // 半条流：头部已发，只能补终止事件；绝不能落到下面的合成分支（二次 writeHead）
-                log.error('responses.stream.incomplete', { rid, broke: String((broke && broke.message) || broke || ''), tail: tail.slice(-80) });
+                log.error('responses.stream.incomplete', { rid, broke: String((broke && broke.message) || broke || ''), tail: carry.slice(-80) });
                 try {
                   res.write('event: response.failed\ndata: ' + JSON.stringify({
                     type: 'response.failed',
-                    response: { id: rid, object: 'realtime.response', status: 'failed', error: { type: 'upstream_stream_broken', message: 'upstream stream interrupted' } }
+                    response: { id: rid, object: 'response', status: 'failed', error: { type: 'upstream_stream_broken', message: 'upstream stream interrupted' } }
                   }) + '\n\n');
                 } catch { }
+              } else if (broke) {
+                log.warn('responses.stream.tail_broke_after_terminal', { rid, msg: String((broke && broke.message) || broke || '') });
               }
               dbg('=== UP STREAM passthrough ok ===\n');
               return res.end();
@@ -229,20 +246,20 @@ const server = http.createServer(async (req, res) => {
       log.info('stream.synth', { rid, textlen: text.length, tools: Array.isArray(body.tools) ? body.tools.length : 0, ms: Date.now() - t0 });
       const id = 'resp_bridge_' + Date.now().toString(36);
       const createdAt = Math.floor(Date.now() / 1000);
-      const item = { id: id + '_msg', type: 'message', role: 'assistant', content: [{ type: 'text', text }] };
+      const item = { id: 'msg_' + id, type: 'message', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text }] };
       const fin = {
-        id, object: 'realtime.response', status: 'completed', created_at: createdAt, output: [item],
+        id, object: 'response', status: 'completed', created_at: createdAt, output: [item],
         usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
         parallel_tool_calls: true
       };
       const ev = (t, o) => res.write('event: ' + t + '\ndata: ' + JSON.stringify({ type: t, ...o }) + '\n\n');
-      ev('response.created', { response: { id, object: 'realtime.response', status: 'in_progress', created_at: createdAt } });
-      ev('response.in_progress', { response: { id, object: 'realtime.response', status: 'in_progress' } });
-      ev('response.output_item.added', { output_index: 0, item: { id: item.id, type: 'message', role: 'assistant', content: [] } });
-      ev('response.content_part.added', { item_id: item.id, output_index: 0, content_index: 0, part: { type: 'text', text: '' } });
+      ev('response.created', { response: { id, object: 'response', status: 'in_progress', created_at: createdAt } });
+      ev('response.in_progress', { response: { id, object: 'response', status: 'in_progress' } });
+      ev('response.output_item.added', { output_index: 0, item: { id: item.id, type: 'message', role: 'assistant', status: 'in_progress', phase: 'commentary', content: [] } });
+      ev('response.content_part.added', { item_id: item.id, output_index: 0, content_index: 0, part: { type: 'output_text', text: '' } });
       ev('response.output_text.delta', { item_id: item.id, output_index: 0, content_index: 0, delta: text });
       ev('response.output_text.done', { item_id: item.id, output_index: 0, content_index: 0, text });
-      ev('response.content_part.done', { item_id: item.id, output_index: 0, content_index: 0, part: { type: 'text', text } });
+      ev('response.content_part.done', { item_id: item.id, output_index: 0, content_index: 0, part: { type: 'output_text', text } });
       ev('response.output_item.done', { output_index: 0, item });
       ev('response.completed', { response: fin });
       return res.end();
@@ -384,6 +401,9 @@ const server = http.createServer(async (req, res) => {
 
     return json(res, 404, { error: 'not found', path: p }, req);
   } catch (e) {
+    log.error('request.error', { msg: String((e && e.message) || e), stack: (e && e.stack ? String(e.stack) : '').slice(0, 800) });
+    // 头已发出时再写 500 会抛 ERR_HTTP_HEADERS_SENT，直接收尾即可
+    if (res.headersSent) return res.end();
     return json(res, 500, { error: String((e && e.message) || e) }, req);
   }
 });
