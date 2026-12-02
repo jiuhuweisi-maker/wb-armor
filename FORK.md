@@ -53,3 +53,26 @@
 
 - 本分支不改上游的模型源、不改 `config.toml` 的服务档位；默认模型只在本机 `~/.codex` 里设置。
 - 上游更新时按需 rebase，冲突优先保留上游内核改动 + 本分支的几处定点修复。
+
+## 六、2026-12-02 补修：一键配置环境窗口秒退 / 服务起不来
+
+**现象**：双击 `一键配置环境.cmd` 窗口一闪就没了，服务进程没起来。
+
+**根因**：WorkBuddy 内置 Node 版本目录更新为 `22.23.4-6`，之前装在该目录下的全局包
+`opencode` 丢失（`$env:APPDATA\npm\opencode.cmd` 也不存在）。`start.ps1` 找不到 opencode
+就 `throw '未找到 opencode CLI'`，而 `setup-env.ps1` 是 `$ErrorActionPreference='Stop'`，
+异常一抛整个脚本终止，`start /min` 的最小化窗口随即关闭。
+
+**修复**：
+- `start.ps1`：4097 从「致命错误」降级为「警告继续」——找不到 opencode 只提示，
+  主链路 8788 / 8790 / 8792 照常启动，Codex 仍可用；候选路径补上
+  `D://Program Files\nodejs\opencode.cmd` 等独立 node 安装位置。
+- `setup-env.ps1`：用 try/catch 包住服务启动，单个服务异常不再终止整条链路；
+  新增 `Write-Setup()`，所有输出同步写入 `logs/setup-env.log`，窗口秒退也能查到原因。
+- 恢复 opencode：`node npm-cli.js install -g opencode-ai`（registry 直连即可，
+  不要设失效的 17890 代理），opencode 落在 WorkBuddy node 目录，正好命中候选路径。
+- 编码：改完的 `.ps1` 保持 UTF-8 BOM + CRLF（PS 5.1 要求）。
+
+**验收**：`setup-env.ps1 -GuardSeconds 8` EXITCODE=0，日志完整，8788/8790/4097/8792 全 ONLINE，
+守护正常启动，opencode 单独运行 6 秒后进程存活且 4097 监听。
+

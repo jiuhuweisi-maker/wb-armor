@@ -73,7 +73,7 @@ if (-not (PortUp 8788)) {
   $started += $p.Id
 }
 
-# 4. 4097 opencode serve
+# 4. 4097 opencode serve（免费档兜底链路；缺失只警告，绝不阻断主链路 8788/8790）
 if (-not (PortUp 4097)) {
   $ocCandidates = @(
     "$env:APPDATA\npm\opencode.cmd",
@@ -83,10 +83,20 @@ if (-not (PortUp 4097)) {
   foreach ($d in $wbNodeDirs) {
     $ocCandidates += @((Join-Path $d 'opencode.cmd'), (Join-Path $d 'opencode.ps1'), (Join-Path $d 'opencode'))
   }
+  # opencode 也可能装在独立的 node 目录（如 D:\Program Files\nodejs）
+  foreach ($n in @('D:\Program Files\nodejs\opencode.cmd', 'C:\Program Files\nodejs\opencode.cmd')) {
+    $ocCandidates += $n
+  }
   $oc = $ocCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-  if (-not $oc) { throw '未找到 opencode CLI，请先执行 npm i -g opencode-ai' }
-  $p = Start-Process -FilePath $oc -ArgumentList @('serve', '--port', '4097', '--hostname', '127.0.0.1') -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Logs '4097.out.log') -RedirectStandardError (Join-Path $Logs '4097.err.log') -PassThru
-  $started += $p.Id
+  if (-not $oc) {
+    Write-Host '== 警告：未找到 opencode CLI，4097 免费档兜底不可用 ==' -ForegroundColor Yellow
+    Write-Host '   主链路 8788/8790/8792 不受影响，Codex 仍可正常使用。' -ForegroundColor Yellow
+    Write-Host '   如需恢复免费档：npm i -g opencode-ai' -ForegroundColor Yellow
+  }
+  else {
+    $p = Start-Process -FilePath $oc -ArgumentList @('serve', '--port', '4097', '--hostname', '127.0.0.1') -WindowStyle Hidden -RedirectStandardOutput (Join-Path $Logs '4097.out.log') -RedirectStandardError (Join-Path $Logs '4097.err.log') -PassThru
+    $started += $p.Id
+  }
 }
 
 # 5. 8792 / 8790 Node 桥
