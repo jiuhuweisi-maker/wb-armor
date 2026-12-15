@@ -1409,9 +1409,15 @@ async def forward_chat(
                 *messages,
             ]
     
-    # 限制 tools 数量防止上游拒绝 (CodeBuddy 限制约 30-50 个工具)
+    # tools 上限：Codex 26.x 的 MCP 工具按 namespace 下发，展开后可达 400+ 个函数。
+    # 旧代码写死 30 会把 mcp__windows_mcp / codex_apps 等排在后面的工具全部砍掉，
+    # 模型看不到工具 -> 只能瞎编 mcp__xxx 名字 -> Codex 路由报 unsupported call。
+    # 改为可配置上限（WB_MAX_TOOLS），默认 512；上游若拒绝会在日志里留下真实 HTTP 错误。
     original_tool_count = len(upstream_body.get("tools", []))
-    MAX_TOOLS = 30
+    try:
+        MAX_TOOLS = int(os.environ.get("WB_MAX_TOOLS", "512"))
+    except ValueError:
+        MAX_TOOLS = 512
     if original_tool_count > MAX_TOOLS:
         upstream_body["tools"] = upstream_body["tools"][:MAX_TOOLS]
         diagnostic("tools_truncated", 

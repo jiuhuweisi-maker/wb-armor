@@ -243,9 +243,24 @@ def responses_request_to_chat(body: dict) -> dict:
     # 透传常见参数
     for key in ("temperature", "top_p", "stop", "seed",
                 "presence_penalty", "frequency_penalty",
-                "response_format", "reasoning_effort"):
+                "response_format", "reasoning_effort", "parallel_tool_calls"):
         if key in body:
             chat[key] = body[key]
+
+    # 结构化输出：Responses text.format -> Chat response_format（自动起标题/会话摘要/Plan 模式）
+    text_cfg = body.get("text")
+    fmt = text_cfg.get("format") if isinstance(text_cfg, dict) else None
+    if isinstance(fmt, dict) and fmt.get("type") in ("json_object", "json_schema"):
+        if fmt.get("type") == "json_object":
+            chat["response_format"] = {"type": "json_object"}
+        else:
+            rf: dict[str, Any] = {"type": "json_schema"}
+            src = fmt.get("json_schema") if isinstance(fmt.get("json_schema"), dict) else fmt
+            for k in ("name", "schema", "strict", "description"):
+                if k in src:
+                    rf[k] = src[k]
+            rf.setdefault("name", "response")
+            chat["response_format"] = rf
 
     # max_output_tokens → max_tokens
     if "max_output_tokens" in body:
@@ -290,6 +305,12 @@ class ResponsesStreamConverter:
         self.function_calls: dict[int, dict] = {}  # index -> {id, name, arguments}
         self.finish_reason: str | None = None
         self.usage: dict | None = None
+        self.reasoning_item_added = False
+        self.reasoning_part_added = False
+        self.reasoning_text = ""
+        self.next_output_index = 0
+        self.reasoning_index = 0
+        self.message_index = 0
 
     def feed_chunk(self, chunk: dict) -> list[tuple[str, dict]]:
         """处理一个Chat SSE chunk，返回Responses事件列表"""
@@ -325,6 +346,45 @@ class ResponsesStreamConverter:
             self.finish_reason = choice.get("finish_reason") or self.finish_reason
             delta = choice.get("delta", {})
 
+            # 思考过程：DeepSeek 的 reasoning_content -> Responses 的 reasoning 事件流（与正文分开渲染）
+            rc = delta.get("reasoning_content")
+            if not rc and isinstance(delta.get("reasoning"), str):
+                rc = delta.get("reasoning")
+            if rc:
+                rc_delta = str(rc)
+                self.reasoning_text += rc_delta
+                if not self.reasoning_item_added:
+                    self.reasoning_item_added = True
+                    self.reasoning_index = self.next_output_index
+                    self.next_output_index += 1
+                    events.append(("response.output_item.added", {
+                        "type": "response.output_item.added",
+                        "output_index": self.reasoning_index,
+                        "item": {
+                            "id": "rs_" + self.response_id,
+                            "type": "reasoning",
+                            "status": "in_progress",
+                            "content": [],
+                            "summary": [],
+                        },
+                    }))
+                if not self.reasoning_part_added:
+                    self.reasoning_part_added = True
+                    events.append(("response.content_part.added", {
+                        "type": "response.content_part.added",
+                        "item_id": "rs_" + self.response_id,
+                        "output_index": self.reasoning_index,
+                        "content_index": 0,
+                        "part": {"type": "reasoning_text", "text": ""},
+                    }))
+                events.append(("response.reasoning_text.delta", {
+                    "type": "response.reasoning_text.delta",
+                    "item_id": "rs_" + self.response_id,
+                    "output_index": self.reasoning_index,
+                    "content_index": 0,
+                    "delta": rc_delta,
+                }))
+
             # 文本内容
             if delta.get("content"):
                 text_delta = str(delta["content"])
@@ -333,8 +393,11 @@ class ResponsesStreamConverter:
                 # 首次文本：发出output_item.added + content_part.added
                 if not self.message_item_added:
                     self.message_item_added = True
+                    self.message_index = self.next_output_index
+                    self.next_output_index += 1
                     events.append(("response.output_item.added", {
                         "type": "response.output_item.added",
+                        "output_index": self.message_index,
                         "item": {
                             "id": "msg_" + self.response_id,
                             "type": "message",
@@ -349,6 +412,9 @@ class ResponsesStreamConverter:
                     self.content_part_added = True
                     events.append(("response.content_part.added", {
                         "type": "response.content_part.added",
+                        "item_id": "msg_" + self.response_id,
+                        "output_index": self.message_index,
+                        "content_index": 0,
                         "part": {"type": "output_text", "text": ""},
                     }))
 
@@ -356,7 +422,7 @@ class ResponsesStreamConverter:
                 events.append(("response.output_text.delta", {
                     "type": "response.output_text.delta",
                     "item_id": "msg_" + self.response_id,
-                    "output_index": 0,
+                    "output_index": self.message_index,
                     "content_index": 0,
                     "delta": text_delta,
                 }))
@@ -383,8 +449,11 @@ class ResponsesStreamConverter:
                     slot["name"] = fn_name
                     item_id = slot["id"] or f"fc_{self.response_id}_{index}"
                     slot["id"] = item_id
+                    slot["output_index"] = self.next_output_index
+                    self.next_output_index += 1
                     events.append(("response.output_item.added", {
                         "type": "response.output_item.added",
+                        "output_index": slot["output_index"],
                         "item": {
                             "id": item_id,
                             "type": "function_call",
@@ -400,7 +469,7 @@ class ResponsesStreamConverter:
                     events.append(("response.function_call_arguments.delta", {
                         "type": "response.function_call_arguments.delta",
                         "item_id": slot["id"] or f"fc_{self.response_id}_{index}",
-                        "output_index": 0,
+                        "output_index": slot.get("output_index", 0),
                         "delta": fn_args,
                     }))
 
@@ -410,17 +479,49 @@ class ResponsesStreamConverter:
         """流结束，发出done和completed事件"""
         events: list[tuple[str, dict]] = []
 
+        # 关闭思考块（若上游有 reasoning_content）
+        if self.reasoning_part_added:
+            events.append(("response.reasoning_text.done", {
+                "type": "response.reasoning_text.done",
+                "item_id": "rs_" + self.response_id,
+                "output_index": self.reasoning_index,
+                "content_index": 0,
+                "text": self.reasoning_text,
+            }))
+            events.append(("response.content_part.done", {
+                "type": "response.content_part.done",
+                "item_id": "rs_" + self.response_id,
+                "output_index": self.reasoning_index,
+                "content_index": 0,
+                "part": {"type": "reasoning_text", "text": self.reasoning_text},
+            }))
+        if self.reasoning_item_added:
+            events.append(("response.output_item.done", {
+                "type": "response.output_item.done",
+                "output_index": self.reasoning_index,
+                "item": {
+                    "id": "rs_" + self.response_id,
+                    "type": "reasoning",
+                    "status": "completed",
+                    "content": [{"type": "reasoning_text", "text": self.reasoning_text}],
+                    "summary": [],
+                },
+            }))
+
         # 关闭文本块
         if self.content_part_added:
             events.append(("response.output_text.done", {
                 "type": "response.output_text.done",
                 "item_id": "msg_" + self.response_id,
-                "output_index": 0,
+                "output_index": self.message_index,
                 "content_index": 0,
                 "text": self.text,
             }))
             events.append(("response.content_part.done", {
                 "type": "response.content_part.done",
+                "item_id": "msg_" + self.response_id,
+                "output_index": self.message_index,
+                "content_index": 0,
                 "part": {"type": "output_text", "text": self.text},
             }))
 
@@ -428,6 +529,7 @@ class ResponsesStreamConverter:
         if self.message_item_added:
             events.append(("response.output_item.done", {
                 "type": "response.output_item.done",
+                "output_index": self.message_index,
                 "item": {
                     "id": "msg_" + self.response_id,
                     "type": "message",
@@ -438,10 +540,19 @@ class ResponsesStreamConverter:
                 },
             }))
 
-        # 关闭各个function_call item
+        # 关闭各个function_call item（含 arguments.done，保证并发调用 call_id 一一对应）
         for index, call in sorted(self.function_calls.items()):
+            oi = call.get("output_index", 0)
+            events.append(("response.function_call_arguments.done", {
+                "type": "response.function_call_arguments.done",
+                "item_id": call["id"],
+                "output_index": oi,
+                "name": call["name"],
+                "arguments": call["arguments"],
+            }))
             events.append(("response.output_item.done", {
                 "type": "response.output_item.done",
+                "output_index": oi,
                 "item": {
                     "id": call["id"],
                     "type": "function_call",
@@ -453,6 +564,14 @@ class ResponsesStreamConverter:
 
         # 构造完整response对象
         output_items = []
+        if self.reasoning_item_added:
+            output_items.append({
+                "id": "rs_" + self.response_id,
+                "type": "reasoning",
+                "status": "completed",
+                "content": [{"type": "reasoning_text", "text": self.reasoning_text}],
+                "summary": [],
+            })
         if self.message_item_added:
             output_items.append({
                 "id": "msg_" + self.response_id,
@@ -471,7 +590,7 @@ class ResponsesStreamConverter:
                 "arguments": call["arguments"],
             })
 
-        # 映射usage
+        # 映射usage（含 cached_tokens / reasoning_tokens）
         usage_out = {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -483,6 +602,13 @@ class ResponsesStreamConverter:
             usage_out["input_tokens"] = self.usage.get("prompt_tokens", 0)
             usage_out["output_tokens"] = self.usage.get("completion_tokens", 0)
             usage_out["total_tokens"] = self.usage.get("total_tokens", 0)
+            prompt_details = self.usage.get("prompt_tokens_details") or {}
+            comp_details = self.usage.get("completion_tokens_details") or {}
+            cached = prompt_details.get("cached_tokens")
+            if cached is None:
+                cached = self.usage.get("prompt_cache_hit_tokens", 0)
+            usage_out["input_tokens_details"] = {"cached_tokens": cached or 0}
+            usage_out["output_tokens_details"] = {"reasoning_tokens": comp_details.get("reasoning_tokens", 0) or 0}
 
         # 发出completed
         events.append(("response.completed", {

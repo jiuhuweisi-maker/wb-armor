@@ -114,7 +114,17 @@ if (-not (PortUp 8790)) {
   $started += $p.Id
 }
 
-Start-Sleep -Seconds 3
+# 8788（workbuddy2api）冷启动需要 60-90 秒；旧逻辑只等 3 秒就查状态，
+# 导致刚启动时总把 8788 误报成 OFFLINE。这里改为轮询等待三个主端口就绪（最多 150 秒）。
+$waitPorts = @(8788, 8790, 8792)
+$deadline = (Get-Date).AddSeconds(150)
+while ((Get-Date) -lt $deadline) {
+  $down = @($waitPorts | Where-Object { -not (PortUp $_) })
+  if ($down.Count -eq 0) { break }
+  Start-Sleep -Seconds 2
+}
+$down = @($waitPorts | Where-Object { -not (PortUp $_) })
+if ($down.Count -gt 0) { Write-Host ('== 警告：端口仍未就绪: ' + ($down -join ',')) -ForegroundColor Yellow }
 # 双击 .cmd 时 PATH 里可能没有 python，统一用 venv 解释器 + PYTHONPATH
 $status = & $Py -m wbarmor status | Out-String
 Write-Host $status

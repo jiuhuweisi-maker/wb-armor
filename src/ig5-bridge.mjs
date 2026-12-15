@@ -1,4 +1,6 @@
-// IG5 桥 v13：上游流式可用时原样透传，退化时自合成事件流；失败兜底 opencode 免费档
+// IG5 桥 v14：统一破甲 / 工具归一（namespace 展开+回写）/ 推理强度映射 / 状态链 / 双渠道
+//   主渠道：Codex /v1/responses -> 8788 workbuddy2api -> WorkBuddy 上游
+//   API 渠道：Deepseek-V4.1-Flash (api) -> 同一套破甲/工具/状态链 -> api.deepseek.com（仅换鉴权与 endpoint）
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -25,6 +27,52 @@ function resolvePayload() {
 }
 const PAYLOAD_PATH = resolvePayload();
 const PAYLOAD = fs.readFileSync(PAYLOAD_PATH, 'utf8');
+
+// 读取工作区根目录 .env（KEY=VALUE），只填充尚未设置的变量；API Key 不写进代码/配置
+function loadDotEnv() {
+  for (const p of [process.env.WBA_ENV_FILE, path.join(HERE, '..', '.env')]) {
+    try {
+      if (!p || !fs.existsSync(p)) continue;
+      for (const line of fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+        const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+        if (!m) continue;
+        const v = m[2].replace(/^['"]|['"]$/g, '');
+        if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+      }
+    } catch { }
+  }
+}
+loadDotEnv();
+
+// DeepSeek 官方 API（用户自带 key）模型：模型列表里显示为「Deepseek-V4.1-Flash (api)」，
+// 同样经过本桥的破甲/工具归一/状态链/推理强度映射，只把上游 endpoint 和鉴权换成 .env 里的配置。
+const DEEPSEEK_SLUG = 'deepseek-v4.1-flash-api';
+const DEEPSEEK_MODEL = process.env.DEEPSEEK_UPSTREAM_MODEL || 'deepseek-flash';
+const DEEPSEEK_NAME = 'Deepseek-V4.1-Flash (api)';
+const DEEPSEEK_BASE = (process.env.DEEPSEEK_BASE || 'https://api.deepseek.com').replace(/\/+$/, '');
+function deepseekKey() {
+  return String(process.env.DEEPSEEK_API_KEY || '').trim();
+}
+// DeepSeek 官方只支持 low / high / max 三档；Codex 的 none/medium/xhigh/ultra 收敛映射
+function mapDeepseekEffort(e) {
+  const s = String(e || '').toLowerCase();
+  if (!s || s === 'none' || s === 'minimal' || s === 'low') return 'low';
+  if (s === 'medium' || s === 'high') return 'high';
+  return 'max';
+}
+const DS_RESPONSES_KEYS = new Set(['input', 'instructions', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning',
+  'max_output_tokens', 'temperature', 'top_p', 'stream', 'text', 'truncation', 'metadata', 'previous_response_id',
+  'user', 'store', 'include', 'service_tier', 'prompt_cache_key', 'safety_identifier', 'top_logprobs',
+  'frequency_penalty', 'presence_penalty', 'seed']);
+function buildDeepseekResponsesBody(body) {
+  const out = {};
+  for (const [k, v] of Object.entries(body)) {
+    if (DS_RESPONSES_KEYS.has(k) && v !== undefined) out[k] = v;
+  }
+  out.model = DEEPSEEK_MODEL;
+  return out;
+}
+
 const LOG = [];
 const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-max-age': '86400' };
 const DBG = () => process.env.IG5_DEBUG;
@@ -32,13 +80,18 @@ const DBG_LOG = path.join(HERE, 'ig5-debug.log');
 // 日志轮转：超过 2MB 就把旧文件挪成 .1（保留一份），避免无限增长
 try {
   if (fs.existsSync(DBG_LOG) && fs.statSync(DBG_LOG).size > 2 * 1024 * 1024) {
-    const old = path.join(HERE, 'ig5-debug.log.1');
+    const old = path.join(DBG_LOG, '.1');
     if (fs.existsSync(old)) fs.unlinkSync(old);
     fs.renameSync(DBG_LOG, old);
   }
 } catch { }
-const dbg = (s) => { if (DBG()) fs.appendFileSync(DBG_LOG, s); };
-const STATS = { served: 0, fallbacks: 0, lastModel: null, lastStatus: 0, routes: { responses: 0, chat: 0, messages: 0 } };
+const dbg = (s) => { if (DBG()) { try { fs.appendFileSync(DBG_LOG, s); } catch { } } };
+const STATS = {
+  served: 0, fallbacks: 0, lastModel: null, lastStatus: 0,
+  routes: { responses: 0, chat: 0, messages: 0 },
+  channels: { workbuddy: 0, 'deepseek-api': 0 },
+  armor: { injected: 0, workbuddy: 0, 'deepseek-api': 0, payload_chars: PAYLOAD.length }
+};
 const note = (req, code) => {
   const url = String((req && req.url) || '');
   LOG.push(`${new Date().toISOString()} ${req.method} ${url} -> ${code}`);
@@ -52,7 +105,222 @@ const note = (req, code) => {
 const json = (res, code, obj, req) => { const b = JSON.stringify(obj); res.writeHead(code, { ...CORS, 'content-type': 'application/json', 'content-length': Buffer.byteLength(b) }); res.end(b); if (req) note(req, code); };
 const readBody = async (req) => { const c = []; for await (const x of req) c.push(x); return Buffer.concat(c).toString('utf8'); };
 
-// 把 Responses 的 input 转成 chat messages
+// ---------------------------------------------------------------- 工具/命名空间归一
+// Codex 26.x 把 MCP 工具按 namespace 组下发：{type:"namespace",name:"mcp__cua_repl",tools:[{type:"function",name:"js",...}]}。
+// 上游 chat/completions 只认扁平函数，所以展开为 mcp__cua_repl__js，并记下 扁平名 -> {namespace,name}
+// 的映射；上游返回的 function_call 再按映射写回 {namespace:"mcp__cua_repl", name:"js"}，Codex 路由才能命中 MCP server。
+const NS_MAP = new Map(); // flatName -> { namespace, name }
+function resetNamespaceMap(tools) {
+  // 只保留本次工具列表里出现的命名空间映射，避免陈旧映射污染
+  const next = new Map();
+  const walk = (t, prefix) => {
+    if (!t || typeof t !== 'object') return;
+    const type = t.type || 'function';
+    if (type === 'namespace' && Array.isArray(t.tools)) {
+      const ns = String(t.name || (t.namespace && t.namespace.name) || t.id || '').trim();
+      const base = ns || (prefix ? prefix.replace(/__$/, '') : '');
+      for (const sub of t.tools) walk(sub, base ? base + '__' : prefix);
+      return;
+    }
+    const fnObj = t.function && typeof t.function === 'object' ? t.function : null;
+    const rawName = t.name || (fnObj && fnObj.name) || t.id || null;
+    if (!rawName || !prefix) return;
+    const full = String(rawName).startsWith(prefix) ? String(rawName) : prefix + String(rawName);
+    next.set(full, { namespace: prefix.replace(/__$/, ''), name: String(rawName) });
+  };
+  for (const t of (Array.isArray(tools) ? tools : [])) walk(t, '');
+  for (const [k, v] of next) NS_MAP.set(k, v);
+  return next.size;
+}
+function rewriteFunctionCallNames(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  if (Array.isArray(obj)) { for (const x of obj) rewriteFunctionCallNames(x); return; }
+  const t = obj.type;
+  if ((t === 'function_call' || t === 'custom_tool_call') && typeof obj.name === 'string' && !obj.namespace) {
+    const m = NS_MAP.get(obj.name);
+    if (m) { obj.namespace = m.namespace; obj.name = m.name; }
+  }
+  for (const k of Object.keys(obj)) {
+    const v = obj[k];
+    if (v && typeof v === 'object') rewriteFunctionCallNames(v);
+  }
+}
+function normalizeTools(tools) {
+  const kept = []; const dropped = []; const parts = []; let namespaces = 0;
+  const addTool = (t, prefix) => {
+    if (!t || typeof t !== 'object') { dropped.push('null'); return; }
+    const type = t.type || 'function';
+    if (type === 'namespace' && Array.isArray(t.tools)) {
+      namespaces += 1;
+      const ns = String(t.name || (t.namespace && t.namespace.name) || t.id || '').trim();
+      const nextPrefix = ((prefix || '') + (ns ? ns + '__' : ''));
+      for (const sub of t.tools) addTool(sub, nextPrefix);
+      return;
+    }
+    const fnObj = t.function && typeof t.function === 'object' ? t.function : null;
+    const rawName = t.name || (fnObj && fnObj.name) || t.id || null;
+    if (!rawName || type === 'web_search') { dropped.push((type || '?') + ':' + (t.name || t.id || '-')); return; }
+    const name = prefix && !String(rawName).startsWith(prefix) ? prefix + String(rawName) : String(rawName);
+    const desc = t.description || (fnObj && fnObj.description) || '';
+    let params = t.parameters || (fnObj && fnObj.parameters) || null;
+    if (!params || typeof params !== 'object') params = { type: 'object', properties: {} };
+    if (params.type !== 'object' && !params.properties) params = { type: 'object', properties: {}, ...params };
+    const o = { type: 'function', name, description: desc, parameters: params };
+    if (t.strict !== undefined) o.strict = t.strict;
+    kept.push(o); parts.push(name);
+  };
+  for (const t of tools) addTool(t, '');
+  return { kept, dropped, namespaces, sample: parts };
+}
+
+// ---------------------------------------------------------------- 输入归一
+// function_call 历史：Codex 里带 namespace 的条目（{namespace, name}）还原成上游扁平名；
+// developer 角色在 API 渠道保留、主渠道（workbuddy chat 适配层）转 system。
+function cleanInputItems(items, keepDeveloper) {
+  return (Array.isArray(items) ? items : []).map((it) => {
+    if (!it || typeof it !== 'object') return it;
+    const o = { ...it };
+    delete o.id;
+    if ((o.type === 'function_call' || o.type === 'custom_tool_call') && o.namespace && typeof o.name === 'string') {
+      const ns = String(o.namespace);
+      if (!String(o.name).startsWith(ns + '__')) o.name = ns + '__' + String(o.name);
+      delete o.namespace;
+    }
+    if (o.role === 'developer' && !keepDeveloper) o.role = 'system';
+    return o;
+  });
+}
+function inputToItems(input) {
+  if (Array.isArray(input)) return input;
+  if (input === undefined || input === null) return [];
+  return [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: String(input) }] }];
+}
+
+// ---------------------------------------------------------------- 多模态降级
+function hasImageParts(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  if (Array.isArray(obj)) return obj.some(hasImageParts);
+  if (obj.type === 'input_image' || obj.type === 'image_url' || obj.type === 'image') return true;
+  return Object.values(obj).some((v) => (v && typeof v === 'object' ? hasImageParts(v) : false));
+}
+function degradeImagesInBody(body) {
+  const IMG_PLACEHOLDER = '[图片已省略：当前上游模型不支持视觉输入，请基于文字继续]';
+  const walk = (v) => {
+    if (!v || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(walk);
+    const o = {};
+    for (const [k, val] of Object.entries(v)) o[k] = walk(val);
+    if (o.type === 'input_image') return { type: 'input_text', text: IMG_PLACEHOLDER };
+    if (o.type === 'image_url' && o.image_url) return { type: 'input_text', text: IMG_PLACEHOLDER };
+    if (Array.isArray(o.content) && o.content.length) {
+      // 多模态 content 数组里只剩占位文本：若是纯文本数组，保持数组形态即可（各协议都接受）
+    }
+    return o;
+  };
+  return walk(body);
+}
+async function postJsonWithFallback(url, bodyObj, headers, signal, rid, label) {
+  let up = await fetch(url, { method: 'POST', headers, body: JSON.stringify(bodyObj), signal });
+  if (up.ok || ![400, 415, 422].includes(up.status) || !hasImageParts(bodyObj)) return { up, bodyObj };
+  const t = await up.text().catch(() => '');
+  if (!/image|vision|multimodal|modality|unsupported.*content/i.test(t)) {
+    return { up: new Response(t, { status: up.status, headers: up.headers }), bodyObj };
+  }
+  log.warn('image.degraded', { rid, channel: label, status: up.status });
+  const deg = degradeImagesInBody(bodyObj);
+  const up2 = await fetch(url, { method: 'POST', headers, body: JSON.stringify(deg), signal });
+  return { up: up2, bodyObj: deg };
+}
+
+// ---------------------------------------------------------------- 响应状态链（previous_response_id）
+const RESP_STORE = new Map(); // response.id -> { input, output, ts }
+const RESP_STORE_MAX = 64;
+function storeResponse(id, input, output) {
+  if (!id) return;
+  RESP_STORE.delete(id);
+  RESP_STORE.set(String(id), { input: input || [], output: output || [], ts: Date.now() });
+  while (RESP_STORE.size > RESP_STORE_MAX) {
+    const oldest = RESP_STORE.keys().next().value;
+    RESP_STORE.delete(oldest);
+  }
+}
+function getStoredResponse(id) {
+  const r = RESP_STORE.get(String(id));
+  if (r) { RESP_STORE.delete(String(id)); RESP_STORE.set(String(id), r); }
+  return r || null;
+}
+
+// ---------------------------------------------------------------- SSE 流：命名空间回写 + 状态捕获 + 断流兜底
+async function pipeRewrittenStream(upBody, res, rid, req, meta = {}) {
+  res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
+  note(req, 200);
+  const TERM_RE = /response\.(completed|failed|incomplete)\b|event: *error/;
+  let buf = '', sawTerm = false, broke = null, rawOut = null, respId = null, chunks = 0;
+  const emit = (s) => { if (res.destroyed || res.writableEnded) return; try { res.write(s); } catch { } };
+  const handleBlock = (block) => {
+    if (!block) return;
+    if (TERM_RE.test(block)) sawTerm = true;
+    const lines = block.split('\n').map((line) => {
+      if (!line.startsWith('data:')) return line;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return line;
+      try {
+        const obj = JSON.parse(payload);
+        if (obj && obj.type === 'response.completed' && obj.response) {
+          respId = obj.response.id || respId;
+          try { rawOut = JSON.parse(JSON.stringify(obj.response.output || [])); } catch { rawOut = obj.response.output || []; }
+        } else if (obj && obj.response && obj.response.id && !respId) {
+          respId = obj.response.id;
+        }
+        rewriteFunctionCallNames(obj);
+        return 'data: ' + JSON.stringify(obj);
+      } catch { return line; }
+    });
+    emit(lines.join('\n') + '\n\n');
+  };
+  try {
+    for await (const chunk of upBody) {
+      if (res.destroyed || res.writableEnded) break;
+      chunks += 1;
+      buf += Buffer.from(chunk).toString('utf8');
+      buf = buf.replace(/\r\n/g, '\n');
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) !== -1) {
+        const block = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        handleBlock(block);
+      }
+    }
+  } catch (e) { broke = e; }
+  if (buf.trim()) handleBlock(buf);
+  if (respId || rawOut) storeResponse(respId, meta.input || [], rawOut || []);
+  log.info('stream.done', { rid, channel: meta.label || 'workbuddy', resp_id: respId || null, term: sawTerm, chunks });
+  if (!sawTerm) {
+    log.error('responses.stream.incomplete', { rid, channel: meta.label || 'workbuddy', broke: String((broke && broke.message) || broke || '') });
+    emit('event: response.failed\ndata: ' + JSON.stringify({
+      type: 'response.failed',
+      response: { id: respId || rid, object: 'response', status: 'failed', error: { type: 'upstream_stream_broken', message: 'upstream stream interrupted' } }
+    }) + '\n\n');
+  } else if (broke) {
+    log.warn('responses.stream.tail_broke_after_terminal', { rid, msg: String((broke && broke.message) || broke || '') });
+  }
+  if (!res.writableEnded) { try { res.end(); } catch { } }
+  return;
+}
+async function* fromReader(first, reader) {
+  if (first && !first.done) yield first.value;
+  for (;;) {
+    const n = await reader.read();
+    if (n.done) break;
+    yield n.value;
+  }
+}
+function abortOnClientClose(res) {
+  const ac = new AbortController();
+  res.on('close', () => { if (!res.writableEnded) { try { ac.abort(); } catch { } } });
+  return ac;
+}
+
+// 把 Responses 的 input 转成 chat messages（仅兜底合成用）
 const toText = (it) => (typeof it.content === 'string' ? it.content : (Array.isArray(it.content) ? it.content.map((c) => c.text || '').join('') : (it.text || '')));
 function convoOf(body, keep = 8) {
   const items = Array.isArray(body.input) ? body.input : [];
@@ -81,19 +349,28 @@ const server = http.createServer(async (req, res) => {
       payload_path: PAYLOAD_PATH,
       served: STATS.routes.responses + STATS.routes.chat + STATS.routes.messages,
       fallbacks: STATS.fallbacks, served_by_route: STATS.routes,
-      last_model: STATS.lastModel, last_status: STATS.lastStatus,
+      served_by_channel: STATS.channels, armor: STATS.armor,
+      state_cache: RESP_STORE.size, last_model: STATS.lastModel, last_status: STATS.lastStatus,
       recent: LOG.slice(-10)
     }, req);
 
     if (req.method === 'GET' && /\/models$/.test(p)) {
-      const raw = await (await fetch(UP + '/models')).json();
-      const list = Array.isArray(raw.data) ? raw.data : [];
+      let list = [];
+      try {
+        const raw = await (await fetch(UP + '/models')).json();
+        list = Array.isArray(raw.data) ? raw.data : [];
+      } catch (e) {
+        log.warn('models.upstream.error', { msg: String((e && e.message) || e) });
+      }
       const clean = [];
       for (const m of list) {
         const id = String(m.id || '').replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim();
         if (id) clean.push({ id, object: 'model', created: m.created || 0, owned_by: 'workbuddy-proxy', name: String(m.name || id).replace(/\s*\(x[0-9.]+\)\s*$/i, '').trim() });
       }
-      clean.sort((a, b) => (a.id === 'deepseek-v4.1-flash' ? -1 : b.id === 'deepseek-v4.1-flash' ? 1 : 0));
+      // 自带 API Key 的 DeepSeek 官方通道：名称带 (api) 后缀，便于和 WorkBuddy 通道区分
+      if (deepseekKey()) clean.push({ id: DEEPSEEK_SLUG, object: 'model', created: 0, owned_by: 'deepseek-api', name: DEEPSEEK_NAME });
+      const rank = (id) => (id === 'deepseek-v4.1-flash' ? 0 : id === DEEPSEEK_SLUG ? 1 : 2);
+      clean.sort((a, b) => rank(a.id) - rank(b.id));
       return json(res, 200, { object: 'list', data: clean, models: clean }, req);
     }
 
@@ -102,112 +379,139 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse(raw);
       const rid = log.rid();
       res.setHeader('x-ig5-rid', rid);
+      const ac = abortOnClientClose(res);
       log.info('responses.start', { rid, model: body.model, stream: !!body.stream, tools: Array.isArray(body.tools) ? body.tools.length : 0, items: Array.isArray(body.input) ? body.input.length : 0 });
       dbg(`\n=== ${new Date().toISOString()} REQ ===\n${raw.slice(0, 4000)}\n`);
       body.model = body.model || 'deepseek-v4.1-flash';
-      const ocDirect = typeof body.model === 'string' && body.model.startsWith('oc-');
-      if (ocDirect) body.model = body.model.slice(3);
+      const isApi = body.model === DEEPSEEK_SLUG;
+      const channel = isApi ? 'deepseek-api' : 'workbuddy';
+      STATS.channels[channel] = (STATS.channels[channel] || 0) + 1;
       STATS.served += 1;
       STATS.lastModel = body.model;
-      const instr = typeof body.instructions === 'string' ? body.instructions : '';
-      delete body.instructions;
-      const sysItem = { type: 'message', role: 'user', content: [{ type: 'input_text', text: PAYLOAD + (instr ? '\n\n' + instr : '') }] };
-      const clean = (arr) => arr.map((it) => { const o = { ...it }; delete o.id; if (o.role === 'developer') o.role = 'system'; return o; });
-      if (Array.isArray(body.input)) body.input = [sysItem, ...clean(body.input)];
-      else body.input = [sysItem, { type: 'message', role: 'user', content: [{ type: 'input_text', text: String(body.input || '') }] }];
 
+      if (isApi && !deepseekKey()) {
+        return json(res, 503, { error: { type: 'deepseek_key_missing', message: '未配置 DeepSeek API Key（.env 中 DEEPSEEK_API_KEY）' } }, req);
+      }
+
+      let ocDirect = false;
+      if (!isApi && typeof body.model === 'string' && body.model.startsWith('oc-')) { ocDirect = true; body.model = body.model.slice(3); }
+
+      // 1) previous_response_id：反代层缓存还原完整历史（两个渠道共用）
+      if (body.previous_response_id) {
+        const prev = getStoredResponse(body.previous_response_id);
+        if (prev) {
+          const cur = inputToItems(body.input);
+          body.input = [...prev.input, ...prev.output, ...cur];
+          log.info('state.restored', { rid, channel, previous_response_id: String(body.previous_response_id), items: body.input.length });
+        } else {
+          log.warn('state.missing', { rid, channel, previous_response_id: String(body.previous_response_id) });
+        }
+        delete body.previous_response_id;
+      }
+
+      // 2) 破甲注入（共用）：追加到 instructions 末尾，或以独立 developer/system 消息块前置；
+      //    绝不覆盖 Codex 原生 developer/system 指令与工具协议说明。
+      const instr0 = typeof body.instructions === 'string' ? body.instructions : '';
+      let armorMode = 'developer-message+append';
+      if (instr0) { body.instructions = instr0 + '\n\n' + PAYLOAD; armorMode = 'instructions+append'; }
+      else { delete body.instructions; }
+      const armorMsg = { type: 'message', role: isApi ? 'developer' : 'system', content: [{ type: 'input_text', text: PAYLOAD }] };
+
+      // 3) 输入归一（共用）：namespace function_call 还原扁平名；workbuddy 渠道 developer->system
+      const rawItems = inputToItems(body.input);
+      const cleaned = cleanInputItems(rawItems, isApi);
+      const historyInput = cleaned.map((x) => ({ ...x }));   // 状态链存档（不含破甲块）
+      body.input = instr0 ? cleaned : [armorMsg, ...cleaned];
+
+      // 4) 工具归一（共用）：namespace 展开为 function 并登记回写映射
       if (Array.isArray(body.tools)) {
         const before = body.tools.length;
         const typesSeen = [...new Set(body.tools.map((t) => (t && (t.type || '?')) || '?'))].join(',');
-        // 上游只认 {type:function,name,parameters}；其它类型（custom / namespace / web_search 等）
-        // 包成 function 形态后【保留】，绝不丢弃 —— 丢弃 = 客户端工具（写文件 / patch / shell）凭空消失。
-        // 归一化：name 缺失时回退 t.function.name 或 t.id；parameters 缺失给空 object（勿塞假 required）。
-        const norm = (t) => {
-          if (!t) return null;
-          const fnObj = t.function && typeof t.function === 'object' ? t.function : null;
-          const name = t.name || (fnObj && fnObj.name) || t.id || null;
-          if (!name) return null;
-          const desc = t.description || (fnObj && fnObj.description) || '';
-          let params = t.parameters || (fnObj && fnObj.parameters) || null;
-          if (!params || typeof params !== 'object') params = { type: 'object', properties: {} };
-          if (params.type !== 'object' && !params.properties) params = { type: 'object', properties: {}, ...params };
-          const o = { type: 'function', name, description: desc, parameters: params };
-          if (t.strict !== undefined) o.strict = t.strict;
-          return o;
-        };
-        const kept = []; const dropped = [];
-        for (const t of body.tools) {
-          const o = norm(t);
-          if (o) kept.push(o); else dropped.push((t && (t.type || '?') + ':' + (t.name || t.id || '-')) || 'null');
-        }
+        if (DBG()) { try { fs.writeFileSync(path.join(HERE, 'ig5-tools-sample.json'), JSON.stringify(body.tools, null, 1).slice(0, 300000)); } catch { } }
+        resetNamespaceMap(body.tools);
+        const { kept, dropped, namespaces } = normalizeTools(body.tools);
         body.tools = kept;
-        // 丢掉的是「无名且无法归一」的，记录明细，避免静默
-        dbg(`=== TOOLS in=${before}[${typesSeen}] out=${kept.length} dropped=${dropped.length}${dropped.length ? ' [' + dropped.join(',') + ']' : ''} ===\n`);
-        if (kept.length === 0) delete body.tools; // 空数组上游可能拒，直接省略
+        dbg(`=== TOOLS in=${before}[${typesSeen}] out=${kept.length} namespaces=${namespaces} dropped=${dropped.length}${dropped.length ? ' [' + dropped.join(',') + ']' : ''} ===\n`);
+        if (DBG()) dbg('=== TOOL NAMES: ' + kept.map((x) => x.name).join(', ') + ' ===\n');
+        if (kept.length === 0) delete body.tools;
       }
 
+      // 5) 推理强度映射（共用）：日志打印 from -> to
+      const effort = body.reasoning && typeof body.reasoning === 'object' ? body.reasoning.effort : undefined;
+      let effortTo;
+      if (isApi) {
+        effortTo = mapDeepseekEffort(effort);
+        if (body.reasoning && typeof body.reasoning === 'object') body.reasoning = { ...body.reasoning, effort: effortTo };
+        else body.reasoning = { effort: effortTo };
+        log.info('reasoning.map', { rid, model: body.model, channel, from: effort ? String(effort) : null, to: effortTo });
+      } else {
+        if (effort) body.reasoning_effort = String(effort);
+        effortTo = body.reasoning_effort ? String(body.reasoning_effort) : 'default';
+        log.info('reasoning.map', { rid, model: body.model, channel, from: effort ? String(effort) : (body.reasoning_effort || null), to: effortTo });
+      }
+      dbg(`=== REASONING channel=${channel} effort=${effort || '-'} -> ${effortTo} ===\n`);
+
+      STATS.armor.injected += 1;
+      STATS.armor[channel] += 1;
+      log.info('armor.inject', { rid, channel, mode: armorMode, payload_chars: PAYLOAD.length, payload_path: PAYLOAD_PATH, tools: Array.isArray(body.tools) ? body.tools.length : 0 });
+      dbg(`=== ARMOR channel=${channel} mode=${armorMode} payload_chars=${PAYLOAD.length} tool_msgs=${body.tools ? body.tools.length : 0} ===\n`);
+
       const wantStream = !!body.stream;
+      const streamMeta = { input: historyInput, label: channel };
       let text = '';
-      // 必须在分支外：兜底合成分支的日志也要用它，放里面会 ReferenceError 把已开头的流弄死
       const t0 = Date.now();
 
-      // 1) 上游流式：先窥探首块，合法 SSE 就原样透传（保证客户端多轮状态机正确）
+      // ================= API 渠道：同一套破甲/工具/状态链，仅换 endpoint + 鉴权 =================
+      if (isApi) {
+        const dsBody = buildDeepseekResponsesBody(body);
+        let r1;
+        try {
+          r1 = await postJsonWithFallback(DEEPSEEK_BASE + '/responses', dsBody,
+            { 'content-type': 'application/json', authorization: 'Bearer ' + deepseekKey() }, ac.signal, rid, 'deepseek-api');
+        } catch (e) {
+          if (ac.signal.aborted) { log.info('client.aborted', { rid, channel }); return; }
+          log.error('deepseek.fetch.error', { rid, msg: String((e && e.message) || e) });
+          return json(res, 502, { error: { type: 'deepseek_unreachable', message: String((e && e.message) || e) } }, req);
+        }
+        const up = r1.up;
+        const sent = r1.bodyObj;
+        log.info('deepseek.upstream', { rid, status: up.status, stream: wantStream, effort: effortTo, armor_mode: armorMode, payload_chars: PAYLOAD.length, tools: Array.isArray(sent.tools) ? sent.tools.length : 0 });
+        dbg(`=== DS API REQ model=${sent.model} stream=${wantStream} tools=${Array.isArray(sent.tools) ? sent.tools.length : 0} effort=${effort || '-'}=>${effortTo} ===\n`);
+        if (!up.ok) {
+          const t = await up.text().catch(() => '');
+          log.error('deepseek.upstream.failed', { rid, status: up.status, body: t.slice(0, 400) });
+          return json(res, up.status, { error: { type: 'deepseek_upstream_error', status: up.status, message: t.slice(0, 1200) } }, req);
+        }
+        if (wantStream && up.body) return pipeRewrittenStream(up.body, res, rid, req, streamMeta);
+        const j = await up.json();
+        if (j && j.id) storeResponse(j.id, historyInput, j.output || []);
+        rewriteFunctionCallNames(j);
+        return json(res, 200, j, req);
+      }
+
+      // ================= 主渠道：8788 workbuddy2api，失败兜底 opencode 免费档 =================
       if (!process.env.IG5_ONLY_FALLBACK && !ocDirect) {
         try {
-          const up = await fetch(UP + '/responses', {
-            method: 'POST', headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ...body, stream: wantStream })
-          });
+          let r1;
+          try {
+            r1 = await postJsonWithFallback(UP + '/responses', { ...body, stream: wantStream },
+              { 'content-type': 'application/json' }, ac.signal, rid, 'workbuddy');
+          } catch (e) {
+            if (ac.signal.aborted) { log.info('client.aborted', { rid, channel }); return; }
+            throw e;
+          }
+          const up = r1.up;
           if (wantStream && up.ok && up.body) {
             const reader = up.body.getReader();
             const first = await reader.read();
             const s0 = first.done ? '' : Buffer.from(first.value).toString('utf8');
-            // 上游首块就是传输错误帧（DNS 失败/断连）时不要透传，直接走下面的免费档兜底，
-            // 否则客户端只会收到一张错误卡而没有回答。
+            // 上游首块就是传输错误帧（DNS 失败/断连）时不要透传，直接走下面的免费档兜底
             const firstChunkIsTransportError = /event: *error/.test(s0) && /getaddrinfo failed|upstream stream interrupted|server_error/.test(s0);
             const passthrough = /^(event:|data:)/.test(s0) && !firstChunkIsTransportError;
             log.info('upstream.first', { rid, ms: Date.now() - t0, status: up.status, bytes: s0.length, passthrough });
             if (passthrough) {
-              res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
-              note(req, 200);
-              res.write(s0);
-              // 终止标记（event: response.completed）后跟着上千字符的 response JSON，
-              // 只看最后 96 字符会把标记截掉、把完整流误判成 incomplete。
-              // 改为逐块检测：保留尾部拼接窗口防跨块切断，命中过终止标记即视为完整。
-              const TERM_RE = /response\.(completed|failed|incomplete)\b|event: *error/;
-              let carry = s0.slice(-256);
-              let sawTerm = TERM_RE.test(s0);
-              let broke = null;
-              try {
-                for (;;) {
-                  const n = await reader.read();
-                  if (n.done) break;
-                  const chunk = Buffer.from(n.value).toString('utf8');
-                  res.write(n.value);
-                  if (!sawTerm) {
-                    const joined = carry + chunk;
-                    if (TERM_RE.test(joined)) sawTerm = true;
-                    carry = joined.slice(-256);
-                  }
-                }
-              } catch (e) {
-                broke = e;
-              }
-              // 已见终止标记就不再补发（即使读尾发生 broke），只有真没见到才补
-              if (!sawTerm) {
-                // 半条流：头部已发，只能补终止事件；绝不能落到下面的合成分支（二次 writeHead）
-                log.error('responses.stream.incomplete', { rid, broke: String((broke && broke.message) || broke || ''), tail: carry.slice(-80) });
-                try {
-                  res.write('event: response.failed\ndata: ' + JSON.stringify({
-                    type: 'response.failed',
-                    response: { id: rid, object: 'response', status: 'failed', error: { type: 'upstream_stream_broken', message: 'upstream stream interrupted' } }
-                  }) + '\n\n');
-                } catch { }
-              } else if (broke) {
-                log.warn('responses.stream.tail_broke_after_terminal', { rid, msg: String((broke && broke.message) || broke || '') });
-              }
               dbg('=== UP STREAM passthrough ok ===\n');
-              return res.end();
+              return pipeRewrittenStream(fromReader(first, reader), res, rid, req, streamMeta);
             }
             try { await reader.cancel(); } catch { }
             dbg(`=== UP STREAM degenerate, len=${s0.length} → 非流式重取 ===\n`);
@@ -215,8 +519,14 @@ const server = http.createServer(async (req, res) => {
             const j = await up.json();
             text = (j.output && j.output[0] && j.output[0].content && j.output[0].content[0] && j.output[0].content[0].text) || '';
             dbg(`=== UP ${up.status} textlen=${text.length} (non-stream) ===\n`);
-            if (text) return json(res, 200, j, req);
+            if (text) {
+              if (j && j.id) storeResponse(j.id, historyInput, j.output || []);
+              rewriteFunctionCallNames(j);
+              return json(res, 200, j, req);
+            }
           } else if (!up.ok) {
+            const et = await up.text().catch(() => '');
+            log.warn('upstream.http.failed', { rid, status: up.status, body: et.slice(0, 200) });
             dbg(`=== UP ${up.status} ===\n`);
           }
         } catch (e) {
@@ -234,10 +544,13 @@ const server = http.createServer(async (req, res) => {
       dbg(`=== FALLBACK/合成 textlen=${text.length} wantStream=${wantStream} ===\n`);
 
       if (!wantStream) {
+        const fid = 'resp_bridge_' + Date.now().toString(36);
+        const fitem = { type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] };
+        storeResponse(fid, historyInput, [fitem]);
         return json(res, 200, {
-          id: 'resp_bridge_' + Date.now().toString(36), object: 'response', status: 'completed', model: body.model,
-          output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }],
-          usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+          id: fid, object: 'response', status: 'completed', model: body.model,
+          output: [fitem],
+          usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }
         }, req);
       }
       res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-fallback': 'opencode', 'x-ig5-rid': rid });
@@ -247,6 +560,7 @@ const server = http.createServer(async (req, res) => {
       const id = 'resp_bridge_' + Date.now().toString(36);
       const createdAt = Math.floor(Date.now() / 1000);
       const item = { id: 'msg_' + id, type: 'message', role: 'assistant', status: 'completed', phase: 'commentary', content: [{ type: 'output_text', text }] };
+      storeResponse(id, historyInput, [item]);
       const fin = {
         id, object: 'response', status: 'completed', created_at: createdAt, output: [item],
         usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } },
@@ -268,13 +582,48 @@ const server = http.createServer(async (req, res) => {
     // Anthropic /v1/messages：DSH 的 deepseek provider 走这个协议
     if (req.method === 'POST' && /\/messages$/.test(p)) {
       const body = JSON.parse((await readBody(req)) || '{}');
+      const ac = abortOnClientClose(res);
       body.model = body.model || 'deepseek-v4.1-flash';
+      if (body.model === DEEPSEEK_SLUG) {
+        const key = deepseekKey();
+        if (!key) return json(res, 503, { type: 'error', error: { type: 'deepseek_key_missing', message: '未配置 DeepSeek API Key' } }, req);
+        const sys0 = typeof body.system === 'string' ? body.system : (Array.isArray(body.system) ? body.system.map((x) => x.text || '').join('') : '');
+        // 破甲：追加在原生 system 之后，不覆盖
+        const ds = { ...body, model: DEEPSEEK_MODEL, system: (sys0 ? sys0 + '\n\n' : '') + PAYLOAD };
+        const rid0 = log.rid();
+        let up0;
+        try {
+          up0 = await fetch(DEEPSEEK_BASE + '/anthropic/v1/messages', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+            body: JSON.stringify(ds), signal: ac.signal
+          });
+        } catch (e) {
+          if (ac.signal.aborted) return;
+          log.error('deepseek.messages.fetch', { rid: rid0, msg: String((e && e.message) || e) });
+          return json(res, 502, { type: 'error', error: { type: 'deepseek_unreachable', message: String((e && e.message) || e) } }, req);
+        }
+        log.info('deepseek.messages', { rid: rid0, status: up0.status, stream: !!ds.stream, armored: true });
+        if (!up0.ok) {
+          const t = await up0.text().catch(() => '');
+          log.error('deepseek.messages.failed', { rid: rid0, status: up0.status, body: t.slice(0, 300) });
+          return json(res, up0.status, { type: 'error', error: { type: 'deepseek_upstream_error', status: up0.status, message: t.slice(0, 1200) } }, req);
+        }
+        if (ds.stream && up0.body) {
+          res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid0 });
+          note(req, 200);
+          try { for await (const c of up0.body) res.write(c); } catch { }
+          return res.end();
+        }
+        return json(res, 200, await up0.json(), req);
+      }
       const sys = typeof body.system === 'string' ? body.system : (Array.isArray(body.system) ? body.system.map((x) => x.text || '').join('') : '');
-      body.system = PAYLOAD + (sys ? '\n\n' + sys : '');
+      // 破甲：追加在原生 system 之后，不覆盖
+      body.system = (sys ? sys + '\n\n' : '') + PAYLOAD;
       const rid = log.rid();
       let up, txt = '';
       try {
-        up = await fetch(UP + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        up = await fetch(UP + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: ac.signal });
         if (up.ok) {
           if (body.stream) {
             res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
@@ -305,6 +654,7 @@ const server = http.createServer(async (req, res) => {
         }
         log.error('messages.upstream', { rid, status: up.status });
       } catch (e) {
+        if (ac.signal.aborted) return;
         log.error('messages.upstream.throw', { rid, msg: String((e && e.message) || e) });
       }
       // 头已发过就绝不再走兜底：二次 writeHead 抛 ERR_HTTP_HEADERS_SENT，连接被硬断
@@ -343,18 +693,55 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && /\/chat\/completions$/.test(p)) {
       const rid = log.rid();
       const body = JSON.parse((await readBody(req)) || '{}');
+      const ac = abortOnClientClose(res);
       body.model = body.model || 'deepseek-v4.1-flash';
       const userMsgs = Array.isArray(body.messages) ? body.messages : [];
+      if (body.model === DEEPSEEK_SLUG) {
+        const key = deepseekKey();
+        if (!key) return json(res, 503, { error: { type: 'deepseek_key_missing', message: '未配置 DeepSeek API Key' } }, req);
+        const allowed = ['stream', 'temperature', 'top_p', 'max_tokens', 'max_completion_tokens', 'tools', 'tool_choice',
+          'reasoning_effort', 'response_format', 'stop', 'frequency_penalty', 'presence_penalty', 'stream_options', 'thinking', 'parallel_tool_calls'];
+        const ds = { model: DEEPSEEK_MODEL, messages: [{ role: 'system', content: PAYLOAD }, ...userMsgs] };
+        for (const k of allowed) if (body[k] !== undefined) ds[k] = body[k];
+        if (ds.reasoning_effort) { const f = ds.reasoning_effort; ds.reasoning_effort = mapDeepseekEffort(f); log.info('reasoning.map', { rid, model: body.model, channel: 'deepseek-api', from: String(f), to: ds.reasoning_effort }); }
+        let up0;
+        try {
+          up0 = await fetch(DEEPSEEK_BASE + '/chat/completions', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+            body: JSON.stringify(ds), signal: ac.signal
+          });
+        } catch (e) {
+          if (ac.signal.aborted) return;
+          log.error('deepseek.chat.fetch', { rid, msg: String((e && e.message) || e) });
+          return json(res, 502, { error: { type: 'deepseek_unreachable', message: String((e && e.message) || e) } }, req);
+        }
+        log.info('deepseek.chat', { rid, status: up0.status, stream: !!ds.stream, armored: true });
+        if (!up0.ok) {
+          const t = await up0.text().catch(() => '');
+          log.error('deepseek.chat.failed', { rid, status: up0.status, body: t.slice(0, 300) });
+          return json(res, up0.status, { error: { type: 'deepseek_upstream_error', status: up0.status, message: t.slice(0, 1200) } }, req);
+        }
+        if (ds.stream && up0.body) {
+          res.writeHead(200, { ...CORS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'x-ig5-rid': rid });
+          note(req, 200);
+          try { for await (const c of up0.body) res.write(c); } catch { }
+          return res.end();
+        }
+        return json(res, 200, await up0.json(), req);
+      }
+      // 破甲：独立 system 消息块（追加在主渠道消息之前，不修改用户消息）
       body.messages = [{ role: 'system', content: PAYLOAD }, ...userMsgs];
 
       let up = null;
       let upErr = null;
       try {
         const t0 = Date.now();
-        up = await fetch(UP + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        up = await fetch(UP + '/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: ac.signal });
         log.info('chat.upstream', { rid, status: up.status, ms: Date.now() - t0, stream: !!body.stream });
         if (!up.ok) upErr = 'HTTP ' + up.status;
       } catch (e) {
+        if (ac.signal.aborted) return;
         upErr = String((e && e.message) || e);
         log.error('chat.upstream.error', { rid, msg: upErr });
       }
@@ -408,7 +795,7 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const srv = server.listen(PORT, '127.0.0.1', () => console.log(`ig5-bridge v13 on ${PORT} -> ${UP}`));
+const srv = server.listen(PORT, '127.0.0.1', () => console.log(`ig5-bridge v14 on ${PORT} -> ${UP}`));
 srv.on('error', (e) => {
   log.error('listen.error', { port: PORT, code: e && e.code, msg: String((e && e.message) || e) });
   console.error('listen failed on ' + PORT + ': ' + (e && e.code));

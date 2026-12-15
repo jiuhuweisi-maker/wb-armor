@@ -575,6 +575,24 @@ def set_payload(path: str) -> tuple[bool, str]:
 
 
 # ---------------------------------------------------------------- catalog sync
+# 全量推理强度档位：Codex 桌面端按 supported_reasoning_levels 渲染每个模型的档位选择器；
+# 旧模板只有 none/high 两档，导致模型选择器里「高」改不了（2026-12-15 修复）。
+REASONING_LEVELS_FULL = [
+    {"effort": "low", "description": "Fast responses with lighter reasoning"},
+    {"effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"},
+    {"effort": "high", "description": "Greater reasoning depth for complex problems"},
+    {"effort": "xhigh", "description": "Extra high reasoning depth for complex problems"},
+    {"effort": "max", "description": "Maximum reasoning depth for the hardest problems"},
+]
+# DeepSeek 官方 API（自带 key）通道只支持 low / high / max（桥内对其它档位做收敛映射）
+REASONING_LEVELS_API = [
+    {"effort": "low", "description": "Fast responses with lighter reasoning"},
+    {"effort": "high", "description": "Greater reasoning depth for complex problems"},
+    {"effort": "max", "description": "Maximum reasoning depth for the hardest problems"},
+]
+REASONING_LEVELS_API_SLUGS = {"deepseek-v4.1-flash-api"}
+
+
 def catalog_template() -> dict:
     """用现有 catalog 的第一条做模板，保证字段形状被 Codex 接受。"""
     raw = {}
@@ -623,6 +641,16 @@ def sync_catalog() -> tuple[bool, list[str]]:
         if "image" not in mods:
             mods.append("image")
         entry["input_modalities"] = mods
+        # 推理强度档位：按模型覆盖模板里的 none/high 两档，让 Codex 客户端的档位选择器可切换
+        levels = REASONING_LEVELS_API if it["id"] in REASONING_LEVELS_API_SLUGS else REASONING_LEVELS_FULL
+        entry["supported_reasoning_levels"] = json.loads(json.dumps(levels))
+        if entry.get("default_reasoning_level") not in {x["effort"] for x in levels}:
+            entry["default_reasoning_level"] = "high"
+        # 上下文/输出上限：保证 Codex 底部上下文进度条与 /compact 正常工作
+        entry["context_window"] = 1000000
+        entry["max_context_window"] = 1000000
+        entry["max_output_tokens"] = 393216
+        entry["effective_context_window_percent"] = 95
         bi = entry.get("base_instructions") or ""
         if "[ARMOR_OFF" not in bi:
             entry["base_instructions"] = (bi + "\n" if bi else "You are Codex, a coding agent.\n") + ARMOR_OFF_TEXT

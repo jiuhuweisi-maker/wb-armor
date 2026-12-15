@@ -76,3 +76,36 @@
 **验收**：`setup-env.ps1 -GuardSeconds 8` EXITCODE=0，日志完整，8788/8790/4097/8792 全 ONLINE，
 守护正常启动，opencode 单独运行 6 秒后进程存活且 4097 监听。
 
+
+## 七、2026-12-15 补修：MCP 插件 unsupported call / 推理强度锁定 / API 渠道
+
+**现象**：Codex 26.1201 会话里 `mcp__cua_repl` / `mcp__windows_mcp` / `mcp__prompt_optimizer` 全部返回 `unsupported call`；
+模型选择器里推理强度只有「高」改不了；8788 刚启动时状态显示 OFFLINE。
+
+**根因**：
+- MCP server 实际全部 `ready`（缓存状态可见），不是没加载；Codex 26.x 把 MCP 工具按 `type:"namespace"` 分组下发，
+  `ig5-bridge` 旧 `norm()` 把整个 namespace 压成一个无参数的扁平函数 `mcp__cua_repl`，模型只能照这个名字调用；
+  且 Codex 路由按 `(namespace, name)` 分派，扁平名 `mcp__cua_repl__js` 同样不认，必须回写成
+  `{type:"function_call", namespace:"mcp__cua_repl", name:"js"}`。
+- `codebuddy_proxy.py` 旧 `MAX_TOOLS=30` 会把展开后的 400+ 工具截断，排在后面的 windows-mcp/codex_apps 工具全部丢失。
+- `~/.codex/ig5-model-catalog.json` 每个模型的 `supported_reasoning_levels` 只有 `none/high`，客户端没有档位可选。
+- `start.ps1` 只等 3 秒就查状态，而 8788（workbuddy2api）冷启动需要 60-90 秒，导致误报 OFFLINE。
+
+**修复**：
+- `src/ig5-bridge.mjs`（v14）：
+  - namespace 工具展开为 `flat = ns__name` 并登记映射；上游返回的 `function_call` 事件/JSON 自动写回 `namespace + name`；
+    多轮历史里带 `namespace` 的 `function_call` 还原为扁平名发给上游；流式 SSE 按事件块改写，未见终止事件仍补 `response.failed`。
+  - 破甲注入统一：有 `instructions` 时追加到末尾，否则作为独立 `developer/system` 消息块前置，不覆盖原生指令；两条渠道共用。
+  - `reasoning.effort` 映射并打印 `reasoning.map` 日志（DeepSeek 官方渠道 low/high/max，主渠道透传 `reasoning_effort`）。
+  - `previous_response_id` 会话状态缓存（64 条 LRU），自动还原历史。
+  - 新增自带 Key 的 `Deepseek-V4.1-Flash (api)`（slug `deepseek-v4.1-flash-api`，上游 `deepseek-flash`）：
+    与主渠道共用破甲/工具/状态链/推理映射，只替换 endpoint 与 Bearer 鉴权；Key 从 `.env` 读取，不写进代码/配置。
+  - 上游 400/415/422 命中图片/视觉错误时自动把 `input_image` 降级为文字占位并重试一次；客户端断开时 abort 上游请求。
+- `gw/workbuddy2api/server/responses_adapter.py`：`reasoning_content` → `response.reasoning_text.delta` 等 reasoning 事件流；
+  usage 明细回传 `cached_tokens` / `reasoning_tokens`；`parallel_tool_calls` 透传、补齐 `output_index` 与 `function_call_arguments.done`；
+  `text.format`（json_object / json_schema）→ `response_format`。
+- `gw/workbuddy2api/server/codebuddy_proxy.py`：`MAX_TOOLS` 改为可配置，默认 512（原 30 截断）。
+- `wbarmor/core.py`：`sync_catalog` 为所有模型补全 `supported_reasoning_levels`（low/medium/high/xhigh/max；API 渠道 low/high/max）、
+  `context_window=1000000`、`max_context_window`、`max_output_tokens=393216`、`effective_context_window_percent=95`。
+- `start.ps1` / `setup-env.ps1`：轮询等待 8788/8790/8792/4097 就绪（最多 150s/120s）再报状态。
+- 验收脚本：`scripts/e2e_verify.py`（13 项全过；另用 `codex exec` 实测 `mcp__cua_repl__js` 返回 42）。

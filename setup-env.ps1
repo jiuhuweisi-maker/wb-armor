@@ -44,6 +44,11 @@ catch {
 Write-Setup ''
 Write-Setup '== 服务状态 =='
 foreach ($p in 8788, 8790, 4097, 8792) {
+  # 8788 冷启动慢（60-90s），每个端口最多等 120 秒再下结论，避免误报 OFFLINE
+  $deadline = (Get-Date).AddSeconds(120)
+  while (-not (Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Seconds 2
+  }
   $up = [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue)
   Write-Setup ('   ' + $p + ' : ' + $(if ($up) { 'ONLINE' } else { 'OFFLINE' }))
 }

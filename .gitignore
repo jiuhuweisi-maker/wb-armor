@@ -1,10 +1,14 @@
 # ---- secrets / runtime ----
 .workbuddy-ai-session.json
+config/*.key
+.env
 *.session.json
 .payload
 *.log
 logs/
 ig5-debug.log
+ig5-debug.log.*
+ig5-tools-sample.json
 
 # ---- build & temp ----
 dist/

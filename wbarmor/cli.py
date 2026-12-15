@@ -216,6 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     m = asub.add_parser("models")
     m.add_argument("--set", default="")
+    m.add_argument("--bundled", action="store_true")
     m.set_defaults(fn=cmd_models)
 
     ar = asub.add_parser("armor")
